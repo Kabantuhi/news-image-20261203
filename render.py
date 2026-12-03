@@ -1,11 +1,11 @@
-"""Draw the Thursday 3 December 2026 world-news front page.
+#!/usr/bin/env python3
+"""Render the 3 December 2026 world-news front page (news-image-20261203).
 
-Reads news.json sitting next to this file and paints a 1024x1024 front
-page: masthead, lead story, a dotted world map with numbered pins, a
-two-column grid of fourteen story cards, an "also today" ticker and a
-footer. The picture is saved as a palette PNG so the file stays small.
-There is no network access, no clock and no randomness here, so the
-same input always yields the same bytes.
+Reads news.json in this directory and paints a 1024x1024 palette PNG:
+a masthead, one lead story, a dotted world map with fourteen numbered
+pins, fourteen story cards, a UTC timeline, thirty-five wire briefs and
+a footer stating the date window. Deterministic: identical input bytes
+always produce identical output bytes.
 """
 
 import json
@@ -13,289 +13,297 @@ import os
 
 from PIL import Image, ImageDraw, ImageFont
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PAGE_W = 1024
-PAGE_H = 1024
+PAGE_W, PAGE_H = 1024, 1024
+MARGIN = 36
+CONTENT_RIGHT = PAGE_W - MARGIN
+CONTENT_W = PAGE_W - 2 * MARGIN
 
-# --- colours -------------------------------------------------------------
-INK = (16, 42, 32)        # deep green used for headlines
-MAST = (10, 59, 44)       # masthead and footer green
-GOLD = (217, 164, 65)     # masthead rule and date-check gold
-RED = (176, 58, 46)       # kicker chips, map pins, date chips
-PAPER = (255, 255, 255)
-MAP_BG = (220, 230, 241)  # map strip background
-MAP_DOT = (74, 96, 116)   # land dots on the map
-MAP_INK = (31, 58, 95)    # map strip heading
-DARK = (24, 24, 24)       # ticker background
-BODY = (38, 38, 38)       # card body text
-MUTE = (96, 96, 96)       # small grey text
+PAPER = (247, 243, 232)
+INK = (28, 28, 28)
+MUTED = (118, 116, 110)
+RED = (184, 28, 28)
+MAP_BG = (233, 239, 244)
+DOT = (110, 132, 155)
+RULE = (212, 206, 192)
 
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
-FONT_PLAIN = os.path.join(FONT_DIR, "DejaVuSans.ttf")
-FONT_BOLD = os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf")
+SERIF = "DejaVuSerif-Bold.ttf"
+SANS = "DejaVuSans.ttf"
+SANS_BOLD = "DejaVuSans-Bold.ttf"
 
-_CACHE = {}
-
-
-def load_font(size, bold=False):
-    """Return a cached TrueType font; fall back to the bitmap default."""
-    key = (size, bold)
-    if key not in _CACHE:
-        path = FONT_BOLD if bold else FONT_PLAIN
-        try:
-            _CACHE[key] = ImageFont.truetype(path, size)
-        except OSError:
-            _CACHE[key] = ImageFont.load_default()
-    return _CACHE[key]
+_FONT_CACHE = {}
 
 
-def measure(text, size, bold=False):
-    """Pixel width of a string at the given size."""
-    return load_font(size, bold).getlength(text)
+def get_font(name, size):
+    key = (name, size)
+    if key not in _FONT_CACHE:
+        _FONT_CACHE[key] = ImageFont.truetype(os.path.join(FONT_DIR, name), size)
+    return _FONT_CACHE[key]
 
 
-def fit_line(text, size, bold, max_w, marker="..."):
-    """Shorten a string with an ellipsis until it fits max_w pixels."""
-    if measure(text, size, bold) <= max_w:
-        return text
-    while text and measure(text + marker, size, bold) > max_w:
-        text = text[:-1]
-    return text + marker
+def text_width(draw, text, font):
+    return draw.textlength(text, font=font)
 
 
-def wrap_text(text, size, bold, max_w):
-    """Greedy word wrap; returns lines that each fit max_w pixels."""
-    lines = []
-    current = ""
-    for word in text.split():
-        trial = (current + " " + word).strip()
-        if measure(trial, size, bold) <= max_w:
-            current = trial
+def shrink_font(draw, text, name, size, max_w, floor=7):
+    font = get_font(name, size)
+    while size > floor and text_width(draw, text, font) > max_w:
+        size -= 1
+        font = get_font(name, size)
+    return font
+
+
+def wrap_lines(draw, text, font, max_w, limit=2):
+    """Greedy word wrap, capped at `limit` lines; overflow ends with …"""
+    words = text.split()
+    lines, cur = [], ""
+    for word in words:
+        trial = (cur + " " + word).strip()
+        if text_width(draw, trial, font) <= max_w:
+            cur = trial
         else:
-            if current:
-                lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
-    return lines
-
-
-def load_news():
-    """Load the story file that lives next to this script."""
-    with open(os.path.join(HERE, "news.json"), encoding="utf-8") as fh:
-        return json.load(fh)
-
-
-# --- dotted world map ----------------------------------------------------
-# Land cells on a 64-column by 28-row equirectangular grid. Each entry is
-# (row, first column, last column); row 0 is the far north. The shapes
-# are deliberately coarse: at dot size the map only needs to read as the
-# familiar continents, not as a precise atlas.
-LAND_ROWS = [
-    (0, 4, 11), (0, 23, 26), (0, 40, 56),
-    (1, 3, 14), (1, 22, 27), (1, 39, 58),
-    (2, 2, 16), (2, 22, 27), (2, 38, 60),
-    (3, 2, 18), (3, 30, 35), (3, 38, 61),
-    (4, 2, 18), (4, 30, 36), (4, 38, 62),
-    (5, 3, 17), (5, 30, 37), (5, 39, 62),
-    (6, 4, 16), (6, 31, 37), (6, 40, 61),
-    (7, 5, 15), (7, 31, 36), (7, 41, 60),
-    (8, 6, 14), (8, 32, 36), (8, 42, 59),
-    (9, 6, 13), (9, 32, 35), (9, 43, 58),
-    (10, 7, 13), (10, 30, 39), (10, 44, 57),
-    (11, 7, 12), (11, 30, 40), (11, 45, 56),
-    (12, 8, 12), (12, 29, 41), (12, 46, 55),
-    (13, 8, 11), (13, 29, 41), (13, 47, 54),
-    (14, 9, 11), (14, 18, 25), (14, 30, 40), (14, 47, 53),
-    (15, 9, 11), (15, 18, 25), (15, 30, 40), (15, 48, 52),
-    (16, 19, 25), (16, 31, 39), (16, 48, 52),
-    (17, 19, 24), (17, 31, 38), (17, 52, 58),
-    (18, 20, 24), (18, 32, 38), (18, 52, 59),
-    (19, 20, 23), (19, 32, 37), (19, 52, 59),
-    (20, 21, 23), (20, 33, 37), (20, 53, 58),
-    (21, 21, 23), (21, 33, 36), (21, 53, 58),
-    (22, 22, 22), (22, 34, 36), (22, 54, 57),
-    (23, 22, 22), (23, 54, 56),
-    (24, 22, 22),
-    (25, 22, 22),
-    (26, 22, 22),
-    (27, 22, 22),
-]
-MAP_COLS = 64
-MAP_ROWS = 28
-
-
-def paint_header(draw):
-    """Dark green masthead with the paper name and the date."""
-    draw.rectangle([0, 0, PAGE_W, 70], fill=MAST)
-    draw.text((24, 12), "THE WORLD TODAY",
-              font=load_font(46, bold=True), fill=PAPER)
-    draw.text((1000, 24), "THURSDAY 3 DECEMBER 2026",
-              font=load_font(21, bold=True), fill=GOLD, anchor="ra")
-    draw.rectangle([0, 70, PAGE_W, 73], fill=GOLD)
-
-
-def paint_lead(draw, news):
-    """The big story: kicker chip, two-line headline, body, stat column."""
-    lead = news["lead"]
-    # Red rule down the left edge of the block.
-    draw.rectangle([16, 78, 22, 246], fill=RED)
-    # Kicker chip, e.g. "SPACE · NASA".
-    chip = lead["kicker"]
-    chip_w = int(measure(chip, 15, bold=True)) + 16
-    draw.rectangle([30, 80, 30 + chip_w, 102], fill=RED)
-    draw.text((30 + 8, 84), chip, font=load_font(15, bold=True), fill=PAPER)
-    # Two-line headline in deep green.
-    draw.text((30, 108), lead["headline1"],
-              font=load_font(42, bold=True), fill=INK)
-    draw.text((30, 152), lead["headline2"],
-              font=load_font(42, bold=True), fill=INK)
-    # Body wrapped to two lines on the left; the stat column owns the right.
-    for i, line in enumerate(wrap_text(lead["body"], 17, False, 740)):
-        draw.text((30, 200 + i * 22), line,
-                  font=load_font(17), fill=BODY)
-    # Stat column, right aligned: big number, its label, day, month.
-    draw.text((1000, 96), lead["stat_big"],
-              font=load_font(46, bold=True), fill=RED, anchor="ra")
-    draw.text((1000, 146), lead["stat_label"],
-              font=load_font(13, bold=True), fill=INK, anchor="ra")
-    draw.text((1000, 168), lead["day_num"],
-              font=load_font(62, bold=True), fill=RED, anchor="ra")
-    draw.text((1000, 232), lead["month_year"],
-              font=load_font(13, bold=True), fill=INK, anchor="ra")
-
-
-def paint_map(draw, cards):
-    """Light-blue strip: dotted continents and one numbered pin per card."""
-    draw.rectangle([0, 250, PAGE_W, 360], fill=MAP_BG)
-    draw.text((24, 258), "WHERE THE NEWS HAPPENED \u2014 3 DEC \u00b7 ALL TIMES UTC",
-              font=load_font(16, bold=True), fill=MAP_INK)
-    draw.text((1000, 258), "14 PINS \u2014 LEAD + 14 STORIES",
-              font=load_font(14, bold=True), fill=MAP_INK, anchor="ra")
-    draw.text((1000, 278), "10 REGIONS \u00b7 14 FIELDS",
-              font=load_font(14, bold=True), fill=MAP_INK, anchor="ra")
-    # Map rectangle and the size of one grid cell inside it.
-    mx0, my0, mx1, my1 = 60, 282, 700, 360
-    cell_w = (mx1 - mx0) / MAP_COLS
-    cell_h = (my1 - my0) / MAP_ROWS
-    for row, c0, c1 in LAND_ROWS:
-        cy = my0 + (row + 0.5) * cell_h
-        for col in range(c0, c1 + 1):
-            cx = mx0 + (col + 0.5) * cell_w
-            draw.ellipse([cx - 1.3, cy - 1.3, cx + 1.3, cy + 1.3],
-                         fill=MAP_DOT)
-    # Pins use the same 64-wide grid; the vertical coordinate is clamped
-    # so no pin is drawn half outside the strip (the southernmost pin
-    # sits just off Australia and would otherwise be clipped).
-    for card in cards:
-        px, py = card["pin"]
-        x = mx0 + (px / (MAP_COLS - 1)) * (mx1 - mx0)
-        y = my0 + (min(py, 23) / (MAP_ROWS - 1)) * (my1 - my0)
-        draw.ellipse([x - 8, y - 8, x + 8, y + 8],
-                     fill=RED, outline=PAPER, width=1)
-        draw.text((x, y), str(card["n"]),
-                  font=load_font(11, bold=True), fill=PAPER, anchor="mm")
-
-
-def paint_stories(draw, cards):
-    """Two columns by seven rows of story cards."""
-    for i, card in enumerate(cards):
-        row, col = divmod(i, 2)
-        x0 = 16 + col * 500
-        y0 = 366 + row * 66
-        x1 = x0 + 492
-        colour = tuple(int(card["color"][j:j + 2], 16)
-                       for j in (1, 3, 5))
-        draw.rectangle([x0, y0, x1, y0 + 62], outline=(232, 232, 232))
-        draw.rectangle([x0, y0, x0 + 6, y0 + 62], fill=colour)
-        # First line: glyph, region and field in the card colour.
-        tag = "%s %s \u00b7 %s" % (card["glyph"], card["region"],
-                                  card["field"])
-        draw.text((x0 + 14, y0 + 4), tag,
-                  font=load_font(13, bold=True), fill=colour)
-        # Date chip pinned to the right edge of the card.
-        stamp = card["date"]
-        chip_w = int(measure(stamp, 11, bold=True)) + 10
-        draw.rectangle([x1 - 8 - chip_w, y0 + 4, x1 - 8, y0 + 20],
-                       fill=RED)
-        draw.text((x1 - 8 - chip_w / 2, y0 + 6), stamp,
-                  font=load_font(11, bold=True), fill=PAPER, anchor="ma")
-        # Headline and body, each shortened with an ellipsis if needed.
-        head = fit_line(card["headline"], 16, True, 470)
-        draw.text((x0 + 14, y0 + 22), head,
-                  font=load_font(16, bold=True), fill=INK)
-        body = fit_line(card["body"], 12, False, 470)
-        draw.text((x0 + 14, y0 + 42), body,
-                  font=load_font(12), fill=BODY)
-
-
-def paint_ticker(draw, briefs):
-    """Dark strip: gold label, then every brief separated by a dot."""
-    draw.rectangle([0, 832, PAGE_W, 936], fill=DARK)
-    draw.rectangle([0, 832, PAGE_W, 834], fill=GOLD)
-    label = "ALSO TODAY:  "
-    joined = " \u00b7 ".join(briefs)
-    # Try sizes until the wrapped text fits the strip height.
-    for size in (9, 8, 7):
-        label_w = measure(label, size, bold=True)
-        lines = []
-        current = ""
-        for word in joined.split():
-            trial = (current + " " + word).strip()
-            limit = 992 - label_w if not lines else 992
-            if measure(trial, size) <= limit:
-                current = trial
-            else:
-                if current:
-                    lines.append(current)
-                current = word
-        if current:
-            lines.append(current)
-        if len(lines) * 12 <= 96:
+            if cur:
+                lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    if len(lines) <= limit:
+        return lines
+    head = lines[:limit - 1]
+    rest = " ".join(lines[limit - 1:])
+    last = ""
+    for word in rest.split():
+        trial = (last + " " + word).strip()
+        if text_width(draw, trial + " …", font) <= max_w:
+            last = trial
+        else:
             break
-    draw.text((16, 838), label, font=load_font(size, bold=True), fill=GOLD)
-    y = 838
-    for i, line in enumerate(lines):
-        x = 16 + (label_w if i == 0 else 0)
-        draw.text((x, y), line, font=load_font(size), fill=PAPER)
-        y += 12
+    return head + [last + " …"]
 
 
-def paint_footer(draw, news):
-    """Green footer: date check, paper name, counts and sources."""
-    draw.rectangle([0, 940, PAGE_W, PAGE_H], fill=MAST)
-    check = "DATE CHECK: " + news["window"].upper()
-    draw.text((24, 952), check, font=load_font(13, bold=True), fill=GOLD)
-    draw.text((1000, 952), "THE WORLD TODAY \u2014 THURSDAY 3 DECEMBER 2026",
-              font=load_font(13, bold=True), fill=PAPER, anchor="ra")
-    counts = ("50 DATED STORIES \u00b7 10 REGIONS \u00b7 14 FIELDS \u00b7 "
-              "14 PINS ON THE MAP \u00b7 SOURCES: "
-              + ", ".join(news["sources"]))
-    draw.text((24, 980), counts, font=load_font(13), fill=PAPER)
+def hex_to_rgb(spec):
+    spec = spec.lstrip("#")
+    return (int(spec[0:2], 16), int(spec[2:4], 16), int(spec[4:6], 16))
 
 
-def compose():
-    """Build the page and save it as a palette PNG next to this file."""
-    news = load_news()
+# Dotted world map: 64 columns x 24 rows, one span list per row.
+# Row 0 is the far north, row 23 the far south. Spans are inclusive
+# column ranges. Every numbered pin in news.json sits on a dot.
+LAND_SPANS = [
+    [(8, 14), (34, 56)],
+    [(4, 17), (21, 24), (32, 60)],
+    [(3, 18), (21, 25), (30, 61)],
+    [(3, 16), (29, 35), (37, 62)],
+    [(3, 17), (28, 29), (30, 37), (39, 62)],
+    [(3, 16), (30, 37), (39, 61)],
+    [(4, 16), (30, 36), (38, 43), (44, 60)],
+    [(5, 16), (30, 39), (40, 44), (46, 49), (51, 55)],
+    [(5, 16), (29, 40), (46, 50), (52, 56)],
+    [(6, 16), (29, 40), (47, 50), (52, 57)],
+    [(9, 14), (17, 20), (29, 40), (47, 49), (53, 57)],
+    [(10, 13), (15, 21), (29, 39), (53, 59)],
+    [(16, 22), (29, 39), (40, 44), (46, 50), (55, 59)],
+    [(9, 12), (16, 22), (30, 38), (55, 58)],
+    [(17, 22), (30, 37)],
+    [(17, 21), (30, 36)],
+    [(17, 21), (30, 36)],
+    [(18, 20), (31, 38)],
+    [(18, 20), (31, 34)],
+    [(18, 20), (32, 34), (56, 58)],
+    [(18, 19), (52, 60)],
+    [(51, 60)],
+    [(52, 60)],
+    [(52, 60)],
+]
+
+
+def draw_masthead(draw, data):
+    title = "THE WORLD TODAY"
+    font = get_font(SERIF, 34)
+    width = text_width(draw, title, font)
+    draw.text(((PAGE_W - width) / 2, 26), title, font=font, fill=INK)
+    draw.line([(MARGIN, 68), (CONTENT_RIGHT, 68)], fill=RED, width=2)
+    small = get_font(SANS_BOLD, 11)
+    draw.text((MARGIN, 76), data["day"].upper(), font=small, fill=INK)
+    right = "50 STORIES · 10 REGIONS · 14 FIELDS"
+    rw = text_width(draw, right, small)
+    draw.text((CONTENT_RIGHT - rw, 76), right, font=small, fill=MUTED)
+
+
+def draw_lead(draw, data):
+    lead = data["lead"]
+    kicker = get_font(SANS_BOLD, 11)
+    draw.text((MARGIN, 96), lead["kicker"], font=kicker, fill=RED)
+    head = get_font(SERIF, 29)
+    draw.text((MARGIN, 114), lead["headline1"], font=head, fill=INK)
+    draw.text((MARGIN, 148), lead["headline2"], font=head, fill=INK)
+    body_font = get_font(SANS, 13)
+    body_lines = wrap_lines(draw, lead["body"], body_font, 724, limit=2)
+    by = 188
+    for line in body_lines:
+        draw.text((MARGIN, by), line, font=body_font, fill=INK)
+        by += 18
+    caption = get_font(SANS, 10)
+    draw.text((MARGIN, 230),
+              "Closest approach 20:14 UTC, about 2,000 miles west of Africa; Jupiter orbit in 2030.",
+              font=caption, fill=MUTED)
+    draw.rectangle([780, 96, 988, 248], outline=INK, width=1)
+    big = get_font(SERIF, 44)
+    stat = lead["stat_big"]
+    sw = text_width(draw, stat, big)
+    draw.text((884 - sw / 2, 106), stat, font=big, fill=INK)
+    label = get_font(SANS_BOLD, 11)
+    lab = lead["stat_label"]
+    lw = text_width(draw, lab, label)
+    draw.text((884 - lw / 2, 160), lab, font=label, fill=INK)
+    draw.line([(800, 188), (968, 188)], fill=RULE, width=1)
+    date_font = get_font(SANS_BOLD, 11)
+    date = lead["date"] + " 2026"
+    dw = text_width(draw, date, date_font)
+    draw.text((884 - dw / 2, 198), date, font=date_font, fill=RED)
+    small = get_font(SANS, 9)
+    sub = "GRAVITY ASSIST"
+    uw = text_width(draw, sub, small)
+    draw.text((884 - uw / 2, 220), sub, font=small, fill=MUTED)
+
+
+MAP_X0, MAP_Y0 = 48, 282
+MAP_COLS, MAP_ROWS = 64, 24
+MAP_CELL_W = (976 - 48) / MAP_COLS
+MAP_CELL_H = (406 - 282) / MAP_ROWS
+
+
+def pin_xy(col, row):
+    row = max(0, min(MAP_ROWS - 1, row))
+    return (MAP_X0 + (col + 0.5) * MAP_CELL_W,
+            MAP_Y0 + (row + 0.5) * MAP_CELL_H)
+
+
+def draw_map(draw, data):
+    draw.rectangle([MARGIN, 256, CONTENT_RIGHT, 424], fill=MAP_BG)
+    title = get_font(SANS_BOLD, 11)
+    draw.text((48, 262), "THE WORLD IN ONE MAP — 14 STORIES PINNED",
+              font=title, fill=INK)
+    for row, spans in enumerate(LAND_SPANS):
+        cy = MAP_Y0 + (row + 0.5) * MAP_CELL_H
+        for lo, hi in spans:
+            for col in range(lo, hi + 1):
+                cx = MAP_X0 + (col + 0.5) * MAP_CELL_W
+                draw.ellipse([cx - 2, cy - 2, cx + 2, cy + 2], fill=DOT)
+    num_font = get_font(SANS_BOLD, 10)
+    for card in data["cards"]:
+        cx, cy = pin_xy(card["pin"][0], card["pin"][1])
+        draw.ellipse([cx - 8, cy - 8, cx + 8, cy + 8],
+                     fill=RED, outline=(255, 255, 255), width=1)
+        label = str(card["n"])
+        lw = text_width(draw, label, num_font)
+        draw.text((cx - lw / 2, cy - 7), label, font=num_font,
+                  fill=(255, 255, 255))
+    draw.line([(48, 412), (976, 412)], fill=MUTED, width=1)
+    tick_font = get_font(SANS, 8)
+    for hour in (0, 6, 12, 18, 24):
+        tx = 48 + hour / 24.0 * 928
+        draw.line([(tx, 409), (tx, 415)], fill=MUTED, width=1)
+        lab = "%02d:00" % hour
+        lw = text_width(draw, lab, tick_font)
+        lx = min(max(tx - lw / 2, 48), 976 - lw)
+        draw.text((lx, 416), lab, font=tick_font, fill=MUTED)
+    mx = 48 + (20 + 14 / 60.0) / 24.0 * 928
+    draw.ellipse([mx - 3, 409, mx + 3, 415], fill=RED)
+    draw.text((mx + 7, 408), "20:14 CLIPPER", font=tick_font, fill=RED)
+
+
+def draw_cards(draw, data):
+    head = get_font(SANS_BOLD, 12)
+    draw.text((MARGIN, 434), "FOURTEEN STORIES THAT MOVED THE DAY",
+              font=head, fill=INK)
+    note = get_font(SANS, 9)
+    right = "NUMBERED ON THE MAP ABOVE"
+    rw = text_width(draw, right, note)
+    draw.text((CONTENT_RIGHT - rw, 437), right, font=note, fill=MUTED)
+    col_x = [MARGIN, 528]
+    col_w = 460
+    row_h = 50
+    y0 = 456
+    tag_font = get_font(SANS_BOLD, 9)
+    head_font = get_font(SERIF, 12)
+    body_font = get_font(SANS, 9)
+    num_font = get_font(SANS_BOLD, 9)
+    for idx, card in enumerate(data["cards"]):
+        col = idx % 2
+        row = idx // 2
+        x = col_x[col]
+        y = y0 + row * row_h
+        accent = hex_to_rgb(card["color"])
+        draw.ellipse([x, y + 2, x + 14, y + 16], fill=accent)
+        nlab = str(card["n"])
+        nw = text_width(draw, nlab, num_font)
+        draw.text((x + 7 - nw / 2, y + 4), nlab, font=num_font,
+                  fill=(255, 255, 255))
+        tag = "%s · %s — %s · %s" % (card["region"], card["field"],
+                                     card["date"], card["source"])
+        draw.text((x + 20, y + 3), tag, font=tag_font, fill=accent)
+        draw.text((x + 20, y + 15), card["headline"], font=head_font, fill=INK)
+        lines = wrap_lines(draw, card["body"], body_font, col_w - 20, limit=2)
+        by = y + 29
+        for line in lines:
+            draw.text((x + 20, by), line, font=body_font, fill=INK)
+            by += 11
+
+
+def draw_ticker(draw, data):
+    head = get_font(SANS_BOLD, 11)
+    draw.text((MARGIN, 816), "THE WIRE — 35 BRIEFS", font=head, fill=INK)
+    note = get_font(SANS, 9)
+    right = "2–3 DECEMBER 2026"
+    rw = text_width(draw, right, note)
+    draw.text((CONTENT_RIGHT - rw, 818), right, font=note, fill=MUTED)
+    col_x = [MARGIN, 360, 684]
+    col_w = 304
+    y0 = 836
+    for i, brief in enumerate(data["briefs"]):
+        col = i // 12
+        row = i % 12
+        x = col_x[col]
+        y = y0 + row * 10
+        text = "•  " + brief
+        font = shrink_font(draw, text, SANS, 8, col_w, floor=7)
+        draw.text((x, y), text, font=font, fill=INK)
+
+
+def draw_footer(draw, data):
+    draw.line([(MARGIN, 968), (CONTENT_RIGHT, 968)], fill=RULE, width=1)
+    line1 = data["window"].upper()
+    f1 = get_font(SANS_BOLD, 11)
+    w = text_width(draw, line1, f1)
+    draw.text(((PAGE_W - w) / 2, 976), line1, font=f1, fill=INK)
+    sources = "Sources: " + " · ".join(data["sources"])
+    f2 = get_font(SANS, 9)
+    w = text_width(draw, sources, f2)
+    draw.text(((PAGE_W - w) / 2, 994), sources, font=f2, fill=MUTED)
+
+
+def build_page(data):
     img = Image.new("RGB", (PAGE_W, PAGE_H), PAPER)
     draw = ImageDraw.Draw(img)
-    paint_header(draw)
-    paint_lead(draw, news)
-    paint_map(draw, news["cards"])
-    paint_stories(draw, news["cards"])
-    paint_ticker(draw, news["briefs"])
-    paint_footer(draw, news)
-    pal = img.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
-    out = os.path.join(HERE, "entry.png")
-    pal.save(out, optimize=True)
-    return out
+    draw_masthead(draw, data)
+    draw_lead(draw, data)
+    draw_map(draw, data)
+    draw_cards(draw, data)
+    draw_ticker(draw, data)
+    draw_footer(draw, data)
+    return img.convert("P", palette=Image.ADAPTIVE, colors=256)
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "news.json"), encoding="utf-8") as fh:
+        data = json.load(fh)
+    page = build_page(data)
+    out = os.path.join(here, "entry.png")
+    page.save(out, format="PNG", optimize=True)
+    print("wrote %s (%d bytes)" % (out, os.path.getsize(out)))
 
 
 if __name__ == "__main__":
-    import hashlib
-
-    path = compose()
-    with open(path, "rb") as fh:
-        blob = fh.read()
-    print("wrote %s (%d bytes) sha256=%s"
-          % (path, len(blob), hashlib.sha256(blob).hexdigest()))
+    main()
