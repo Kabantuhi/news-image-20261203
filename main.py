@@ -37,6 +37,11 @@ def run():
         return fail("entry.png is truncated: no IEND chunk at the end")
     if len(blob) < 33:
         return fail("entry.png too short to hold a header")
+    if blob[12:16] != b"IHDR":
+        return fail("entry.png first chunk is not IHDR")
+    if blob[25] != 3:
+        return fail("entry.png is not a palette PNG (color type %d)"
+                    % blob[25])
     width, height = struct.unpack(">II", blob[16:24])
     if (width, height) != (1024, 1024):
         return fail("entry.png is %dx%d, expected 1024x1024"
